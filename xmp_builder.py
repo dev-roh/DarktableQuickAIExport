@@ -1,4 +1,4 @@
-"""Programmatic Darktable 5.6+ XMP sidecar generator (lens correction, tone/color, subject mask, crop)."""
+"""Programmatic Darktable 5.6+ XMP sidecar generator locked to AI subject bounding boxes and tone parameters."""
 
 from __future__ import annotations
 
@@ -9,34 +9,37 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
+from classifier import merge_ai_decisions
 from triage import get_shoot_paths, load_manifest, save_manifest
 
-# Default Darktable 5.6.2 normal blendop (blendop_version="13")
 DEFAULT_BLENDOP = "gz08eJxjYGBgYAFiCQYYOOHEgAZY0QWAgBGLGANDgz0Ej1Q+dlAx68oBEMbFxwX+AwGIBgCbGCeh"
 BLENDOFF_MULTIPLY_SAFE = "gz10eJxjYGBgYAJiCQYYOOHEgAZY0QWAgBGLGANDgz0Ej1Q+dcF/IADRAG2yHQc="
 
-# Baseline filmicrgb modversion="6" (116 bytes) from Darktable 5.6.2 Sony profile
 DEFAULT_FILMICRGB_GZ = (
     "gz02eJybNXOyIwPDggP//9c7MICBA5A+4QTBEDALqEZ/WYUNSEyWzcKB67qyzb//++3//39/"
     "ECR/9oyPHTOQZgFiRqgeRiQ2DDBBaQBDqRgG"
 )
 
-# Baseline colorbalancergb modversion="5" (132 bytes, 33 little-endian floats)
 _BASE_COLORBALANCE_FLOATS = [
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.1845, 0.20, 0.1845, 0.0, 0.0,
 ]
 
-# Category tuning presets (vibrance, clarity/bilat detail, default exposure EV, subject vignette strength)
 CATEGORY_PRESETS: dict[str, dict[str, Any]] = {
-    "Birds": {"vibrance": 0.12, "clarity": 0.18, "exposure_ev": 0.25, "vignette_ev": -0.35},
-    "Mammals_Wildlife": {"vibrance": 0.10, "clarity": 0.16, "exposure_ev": 0.25, "vignette_ev": -0.35},
-    "Landscape_Habitat": {"vibrance": 0.12, "clarity": 0.20, "exposure_ev": 0.20, "vignette_ev": 0.0},
-    "Macro_Detail": {"vibrance": 0.11, "clarity": 0.18, "exposure_ev": 0.20, "vignette_ev": -0.30},
-    "People_Field": {"vibrance": 0.06, "clarity": 0.08, "exposure_ev": 0.30, "vignette_ev": -0.20},
-    "General": {"vibrance": 0.08, "clarity": 0.12, "exposure_ev": 0.25, "vignette_ev": 0.0},
-    "Needs_Review": {"vibrance": 0.08, "clarity": 0.12, "exposure_ev": 0.25, "vignette_ev": 0.0},
+    "birds": {"vibrance": 0.11, "clarity": 0.20, "exposure_ev": 0.25, "shadow_lift": 0.06, "bg_darken_ev": -0.38},
+    "animals": {"vibrance": 0.10, "clarity": 0.18, "exposure_ev": 0.25, "shadow_lift": 0.05, "bg_darken_ev": -0.35},
+    "insects": {"vibrance": 0.12, "clarity": 0.22, "exposure_ev": 0.20, "shadow_lift": 0.05, "bg_darken_ev": -0.32},
+    "reptiles_amphibians": {"vibrance": 0.10, "clarity": 0.18, "exposure_ev": 0.25, "shadow_lift": 0.06, "bg_darken_ev": -0.32},
+    "flora_flowers": {"vibrance": 0.12, "clarity": 0.16, "exposure_ev": 0.20, "shadow_lift": 0.04, "bg_darken_ev": -0.25},
+    "people": {"vibrance": 0.06, "clarity": 0.08, "exposure_ev": 0.30, "shadow_lift": 0.05, "bg_darken_ev": -0.20},
+    "landscapes/jungle": {"vibrance": 0.10, "clarity": 0.18, "exposure_ev": 0.20, "shadow_lift": 0.07, "bg_darken_ev": 0.0},
+    "landscapes/sunset_sunrise": {"vibrance": 0.14, "clarity": 0.14, "exposure_ev": 0.10, "shadow_lift": 0.08, "bg_darken_ev": 0.0},
+    "landscapes/waters": {"vibrance": 0.10, "clarity": 0.16, "exposure_ev": 0.15, "shadow_lift": 0.05, "bg_darken_ev": 0.0},
+    "landscapes/hills_scenic": {"vibrance": 0.11, "clarity": 0.18, "exposure_ev": 0.20, "shadow_lift": 0.05, "bg_darken_ev": 0.0},
+    "moon_astrophotography": {"vibrance": 0.04, "clarity": 0.24, "exposure_ev": 0.05, "shadow_lift": 0.0, "bg_darken_ev": 0.0},
+    "general": {"vibrance": 0.08, "clarity": 0.12, "exposure_ev": 0.25, "shadow_lift": 0.04, "bg_darken_ev": 0.0},
+    "needs_review": {"vibrance": 0.08, "clarity": 0.12, "exposure_ev": 0.25, "shadow_lift": 0.04, "bg_darken_ev": 0.0},
 }
 
 ASPECT_RATIOS: dict[str, tuple[int, int] | None] = {
@@ -55,44 +58,83 @@ def _encode_dt_gz(raw_bytes: bytes) -> str:
     return f"gz{factor:02d}" + base64.b64encode(compressed).decode("ascii")
 
 
+def _encode_highlights_params(recovery_strength: float = 0.45) -> str:
+    """Encode Darktable `highlights` modversion=4 (48 bytes, inpaint opposed + highlight recovery)."""
+    strength = max(0.0, min(1.0, float(recovery_strength)))
+    return struct.pack(
+        "<ifffffiiffff",
+        5,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        30,
+        6,
+        strength,
+        2.0,
+        0.0,
+        0.0,
+    ).hex()
+
+
 def _encode_exposure_params(exposure_ev: float) -> str:
-    """Encode Darktable `exposure` modversion=6 (24 bytes: mode, black, exposure, pct, target, comp_bias)."""
-    packed = struct.pack("<iffffi", 0, -0.000244140625, float(exposure_ev), 50.0, -4.0, 0)
-    return packed.hex()
+    """Encode Darktable `exposure` modversion=6 (24 bytes)."""
+    return struct.pack("<iffffi", 0, -0.000244140625, float(exposure_ev), 50.0, -4.0, 0).hex()
 
 
-def _encode_colorbalancergb_params(vibrance: float) -> str:
-    """Encode Darktable `colorbalancergb` modversion=5 (132 bytes) with tuned global vibrance."""
+def _encode_colorbalancergb_params(vibrance: float, shadow_lift: float = 0.05) -> str:
+    """Encode Darktable `colorbalancergb` modversion=5 (132 bytes) with shadow lift & vibrance."""
     floats = list(_BASE_COLORBALANCE_FLOATS)
-    floats[19] = float(vibrance)
+    floats[0] = max(-0.25, min(0.35, float(shadow_lift)))
+    floats[19] = max(-0.30, min(0.35, float(vibrance)))
     return _encode_dt_gz(struct.pack("<33f", *floats))
+
+
+def _encode_diffuse_params(sharpen_amount: float = 0.35) -> str:
+    """Encode Darktable `diffuse` modversion=2 (60 bytes) for crisp micro-contrast & edge recovery."""
+    sharp = max(0.0, min(1.0, float(sharpen_amount)))
+    return struct.pack(
+        "<iiiffffffffffff",
+        20,
+        0,
+        2,
+        1.2 + sharp * 0.8,
+        -0.05,
+        0.0,
+        3.0,
+        0.0,
+        0.0,
+        0.0,
+        0.015 + sharp * 0.02,
+        0.03 + sharp * 0.03,
+        -0.10 - sharp * 0.04,
+        0.03,
+        0.0,
+    ).hex()
 
 
 def _encode_bilat_params(strength: float) -> str:
     """Encode Darktable `bilat` (local contrast) modversion=3 (20 bytes)."""
-    packed = struct.pack("<iffff", 1, 0.5, 0.5, float(strength), 0.5)
-    return packed.hex()
+    return struct.pack("<iffff", 1, 0.5, 0.5, max(0.0, min(0.6, float(strength))), 0.5).hex()
 
 
 def _encode_lens_params(camera_model: str, lens_model: str, focal_mm: float, aperture: float) -> str:
-    """
-    Encode Darktable `lens` modversion=10 (356 bytes) using EXIF camera and lens metadata.
-    """
+    """Encode Darktable `lens` modversion=10 (356 bytes) using EXIF camera and lens metadata."""
     header = struct.pack(
         "<iiifffffi",
-        0,                  # method: LENS_CORRECTION_METHOD_LENSFUN
-        7,                  # modify_flags: distortion + TCA + vignetting
-        0,                  # inverse
-        1.0,                # scale
+        0,
+        7,
+        0,
+        1.0,
         float(focal_mm or 50.0),
         float(aperture or 5.6),
-        10.0,               # focus distance
-        1.0,                # crop factor fallback
-        1,                  # target_geom: rectilinear
+        10.0,
+        1.0,
+        1,
     )
     cam_bytes = camera_model.encode("utf-8", errors="ignore")[:127].ljust(128, b"\x00")
     lens_bytes = lens_model.encode("utf-8", errors="ignore")[:127].ljust(128, b"\x00")
-    # Remaining 64 bytes: 7 floats of 1.0, int 1, 1 float 1.0, and trailing options/padding
     tail = struct.pack("<7fi7f", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1, 1.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0)
     raw = (header + cam_bytes + lens_bytes + tail)[:356].ljust(356, b"\x00")
     return _encode_dt_gz(raw)
@@ -101,13 +143,12 @@ def _encode_lens_params(camera_model: str, lens_model: str, focal_mm: float, ape
 def compute_crop_box(
     crop_preset: str = "original",
     subject_bbox: list[float] | None = None,
-    auto_center_subject: bool = False,
+    auto_center_subject: bool = True,
     img_aspect: float = 1.5,
 ) -> tuple[float, float, float, float, int, int]:
     """
-    Compute normalized crop bounds `(left, top, right, bottom, ratio_d, ratio_n)`.
-
-    Supports presets `original`, `3:2`, `16:9`, `4:5`, `1:1` and optional subject-centered framing.
+    Compute normalized crop bounds `(left, top, right, bottom, ratio_d, ratio_n)`
+    locked onto the AI-detected `subject_bbox` when provided.
     """
     ratio = ASPECT_RATIOS.get(crop_preset)
     if ratio is None:
@@ -135,23 +176,37 @@ def compute_crop_box(
 
 
 def _encode_crop_params(left: float, top: float, right: float, bottom: float, ratio_d: int, ratio_n: int) -> str:
-    """Encode Darktable `crop` modversion=1 (24 bytes: left, top, right, bottom, ratio_d, ratio_n)."""
+    """Encode Darktable `crop` modversion=1 (24 bytes)."""
     return struct.pack("<ffffii", left, top, right, bottom, int(ratio_d), int(ratio_n)).hex()
 
 
-def _encode_vignette_params(falloff_ev: float) -> str:
+def _encode_vignette_params(
+    falloff_ev: float,
+    subject_bbox: list[float] | None = None,
+    feather: float = 0.35,
+) -> str:
     """
-    Encode Darktable `vignette` modversion=4 (52 bytes) for subtle subject-pop periphery darkening.
+    Encode Darktable `vignette` modversion=4 (52 bytes) locked to the subject's normalized `[x1, y1, x2, y2]` center.
+    Creates a feathered cinematic falloff that draws focus to the subject without halos.
     """
-    # scale=75%, falloff_scale=50%, brightness=falloff_ev (-0.35), saturation=0, center=(0,0), autoratio=1, wh_ratio=1, dither=0, shape=1, invert=0
+    cx_off, cy_off = 0.0, 0.0
+    scale_pct = 70.0
+    if subject_bbox and len(subject_bbox) == 4:
+        x1, y1, x2, y2 = [float(v) for v in subject_bbox]
+        cx_off = max(-0.45, min(0.45, ((x1 + x2) * 0.5) - 0.5))
+        cy_off = max(-0.45, min(0.45, ((y1 + y2) * 0.5) - 0.5))
+        span = max(0.20, min(0.95, max(x2 - x1, y2 - y1) * 1.45))
+        scale_pct = round(span * 100.0, 1)
+
+    falloff_pct = round(max(25.0, min(85.0, float(feather) * 140.0)), 1)
     return struct.pack(
         "<ffffffffffiii",
-        75.0,
-        50.0,
+        scale_pct,
+        falloff_pct,
         float(falloff_ev),
         0.0,
-        0.0,
-        0.0,
+        cx_off,
+        cy_off,
         1.0,
         0.0,
         0.0,
@@ -167,28 +222,51 @@ def build_xmp_xml(
     crop_preset: str | None = None,
     exposure_ev: float | None = None,
     enable_subject_mask: bool | None = None,
-    auto_center_crop: bool = False,
+    auto_center_crop: bool = True,
 ) -> str:
-    """Build a complete Darktable 5.6+ XMP sidecar string for a manifest record."""
-    category = record.get("category") or "General"
-    preset = CATEGORY_PRESETS.get(category, CATEGORY_PRESETS["General"])
+    """Build a complete Darktable 5.6+ XMP sidecar string using AI vision decisions + EXIF."""
+    category = str(record.get("category") or "general").strip().strip("/")
+    preset = CATEGORY_PRESETS.get(category, CATEGORY_PRESETS["general"])
 
-    ev = float(exposure_ev if exposure_ev is not None else record.get("exposure_ev", preset["exposure_ev"]))
+    base_ev = float(exposure_ev if exposure_ev is not None else record.get("exposure_ev", preset["exposure_ev"]))
+    mask_lift = float(record.get("mask_exposure_lift") or 0.0)
+    ev = base_ev + (mask_lift * 0.5)
+
+    hi_recovery = float(record.get("highlight_recovery", 0.45))
+    shadow_lift = float(record.get("shadow_lift", preset["shadow_lift"]))
+    vibrance = float(record.get("vibrance", preset["vibrance"]))
+    sharpen_amt = float(record.get("sharpen_amount") if record.get("sharpen_amount") is not None else preset["clarity"])
+
+    iso_val = int(record.get("iso") or 0)
+    default_denoise = min(1.0, max(0.15, iso_val / 6400.0)) if iso_val else 0.20
+    denoise_lvl = float(record.get("denoise_level") if record.get("denoise_level") is not None else default_denoise)
+
     crop_name = crop_preset or record.get("crop_preset") or "original"
     mask_on = bool(
         enable_subject_mask if enable_subject_mask is not None else record.get("enable_subject_mask", True)
     )
-    vignette_ev = float(preset["vignette_ev"]) if mask_on else 0.0
+    bg_darken = float(record.get("mask_bg_darken_ev") if record.get("mask_bg_darken_ev") is not None else preset["bg_darken_ev"])
+    vignette_ev = bg_darken if mask_on else 0.0
+    feather = float(record.get("mask_feather") or 0.35)
+    subject_bbox = record.get("subject_bbox")
 
     crop_box = compute_crop_box(
         crop_preset=crop_name,
-        subject_bbox=record.get("subject_bbox"),
+        subject_bbox=subject_bbox,
         auto_center_subject=auto_center_crop,
     )
 
     history: list[dict[str, Any]] = [
         {
             "num": 0,
+            "operation": "highlights",
+            "enabled": 1,
+            "modversion": 4,
+            "params": _encode_highlights_params(hi_recovery),
+            "blendop_params": DEFAULT_BLENDOP,
+        },
+        {
+            "num": 1,
             "operation": "exposure",
             "enabled": 1,
             "modversion": 6,
@@ -196,7 +274,7 @@ def build_xmp_xml(
             "blendop_params": DEFAULT_BLENDOP,
         },
         {
-            "num": 1,
+            "num": 2,
             "operation": "filmicrgb",
             "enabled": 1,
             "modversion": 6,
@@ -204,15 +282,23 @@ def build_xmp_xml(
             "blendop_params": DEFAULT_BLENDOP,
         },
         {
-            "num": 2,
+            "num": 3,
             "operation": "colorbalancergb",
             "enabled": 1,
             "modversion": 5,
-            "params": _encode_colorbalancergb_params(preset["vibrance"]),
+            "params": _encode_colorbalancergb_params(vibrance, shadow_lift=shadow_lift),
             "blendop_params": DEFAULT_BLENDOP,
         },
         {
-            "num": 3,
+            "num": 4,
+            "operation": "diffuse",
+            "enabled": 1,
+            "modversion": 2,
+            "params": _encode_diffuse_params(sharpen_amt),
+            "blendop_params": DEFAULT_BLENDOP,
+        },
+        {
+            "num": 5,
             "operation": "bilat",
             "enabled": 1,
             "modversion": 3,
@@ -247,7 +333,7 @@ def build_xmp_xml(
                 "operation": "vignette",
                 "enabled": 1,
                 "modversion": 4,
-                "params": _encode_vignette_params(vignette_ev),
+                "params": _encode_vignette_params(vignette_ev, subject_bbox=subject_bbox, feather=feather),
                 "blendop_params": DEFAULT_BLENDOP,
             }
         )
@@ -279,8 +365,9 @@ def build_xmp_xml(
     )
 
     derived_from = escape(str(record.get("filename") or ""))
-    iso_val = int(record.get("iso") or 0)
-    denoise_note = "high_iso" if iso_val >= 1600 else "base_iso"
+    rating = int(record.get("rating_1_10") or (8 if record.get("keep") else 2))
+    xmp_rating = max(1, min(5, (rating + 1) // 2))
+    bbox_str = ",".join(str(v) for v in subject_bbox) if subject_bbox else ""
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 4.4.0-Exiv2">
@@ -291,7 +378,7 @@ def build_xmp_xml(
     xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
     xmlns:darktable="http://darktable.sf.net/"
     xmlns:darkroomai="https://github.com/darkroom-ai/ns/1.0/"
-   xmp:Rating="{3 if record.get('keep') else 1}"
+   xmp:Rating="{xmp_rating}"
    xmpMM:DerivedFrom="{derived_from}"
    darktable:xmp_version="5"
    darktable:raw_params="0"
@@ -299,10 +386,14 @@ def build_xmp_xml(
    darktable:history_end="{len(history)}"
    darktable:iop_order_version="5"
    darkroomai:category="{escape(category)}"
+   darkroomai:species="{escape(str(record.get('species_or_subject') or ''))}"
    darkroomai:crop_preset="{escape(crop_name)}"
+   darkroomai:subject_bbox="{escape(bbox_str)}"
    darkroomai:exposure_ev="{ev:.2f}"
-   darkroomai:subject_mask="{str(mask_on).lower()}"
-   darkroomai:denoise_profile="{denoise_note}">
+   darkroomai:highlight_recovery="{hi_recovery:.2f}"
+   darkroomai:shadow_lift="{shadow_lift:.2f}"
+   darkroomai:denoise_level="{denoise_lvl:.2f}"
+   darkroomai:subject_mask="{str(mask_on).lower()}">
    <darktable:history>
     <rdf:Seq>
 {li_blocks}
@@ -319,10 +410,11 @@ def generate_xmps_for_shoot(
     crop_preset: str | None = None,
     exposure_ev: float | None = None,
     enable_subject_mask: bool | None = None,
-    auto_center_crop: bool = False,
+    auto_center_crop: bool = True,
     only_kept: bool = True,
 ) -> list[Path]:
-    """Write `.xmp` sidecar files into `<TARGET_DIR>/.darkroom_work/xmp/` and update manifest."""
+    """Merge `ai_decisions.json`, write `.xmp` sidecars into `.darkroom_work/xmp/`, and update manifest."""
+    merge_ai_decisions(target_dir)
     paths = get_shoot_paths(target_dir)
     paths["xmp_dir"].mkdir(parents=True, exist_ok=True)
     manifest = load_manifest(paths["manifest_path"])

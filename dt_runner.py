@@ -1,4 +1,4 @@
-"""Bounded 2-worker Darktable CLI export runner with isolated `--configdir` folders."""
+"""Bounded 2-worker Darktable CLI preview & export runner with isolated `--configdir` folders."""
 
 from __future__ import annotations
 
@@ -48,9 +48,7 @@ def prepare_worker_configdir(work_dir: Path, worker_idx: int, jpeg_quality: int 
     cfg_dir.mkdir(parents=True, exist_ok=True)
     rc_path = cfg_dir / "darktablerc"
 
-    desired = {
-        "plugins/imageio/format/jpeg/quality": str(int(jpeg_quality)),
-    }
+    desired = {"plugins/imageio/format/jpeg/quality": str(int(jpeg_quality))}
     lines: list[str] = []
     seen: set[str] = set()
     if rc_path.exists():
@@ -78,12 +76,11 @@ def _export_one(
     max_edge: int,
     overwrite: bool,
 ) -> dict[str, Any]:
-    """Run a single `darktable-cli` export into `<TARGET_DIR>/exports/<Category>/<stem>.jpg`."""
+    """Run a single `darktable-cli` render/export into `out_jpg`."""
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     if out_jpg.exists() and not overwrite:
         return {"raw_path": str(raw_path), "out_jpg": str(out_jpg), "status": "skipped_existing", "returncode": 0}
 
-    # Use forward slashes for output file path so darktable-cli on Windows does not eat backslashes
     cmd = [
         str(dt_cli),
         str(raw_path),
@@ -116,21 +113,21 @@ def _export_one(
     }
 
 
-def export_shoot(
+def _run_darktable_batch(
     target_dir: Path | str,
-    max_edge: int = 2048,
-    jpeg_quality: int = 95,
-    workers: int = MAX_SAFE_WORKERS,
-    overwrite: bool = False,
-    darktable_cli_path: str | Path | None = None,
-    crop_preset: str | None = None,
-    exposure_ev: float | None = None,
-    enable_subject_mask: bool | None = None,
-    auto_center_crop: bool = False,
+    output_base_dir: Path,
+    manifest_field: str,
+    max_edge: int,
+    jpeg_quality: int,
+    workers: int,
+    overwrite: bool,
+    darktable_cli_path: str | Path | None,
+    crop_preset: str | None,
+    exposure_ev: float | None,
+    enable_subject_mask: bool | None,
+    auto_center_crop: bool,
 ) -> dict[str, Any]:
-    """
-    Generate XMP sidecars and run `darktable-cli` across kept frames using at most 2 workers.
-    """
+    """Generate XMPs and run `darktable-cli` across kept frames using <= 2 workers."""
     dt_cli = find_darktable_cli(darktable_cli_path)
     safe_workers = max(1, min(MAX_SAFE_WORKERS, int(workers)))
 
@@ -151,12 +148,10 @@ def export_shoot(
 
     jobs: list[tuple[dict[str, Any], Path, Path, Path]] = []
     for rec in records:
-        category = rec.get("category") or "General"
-        if category == "Needs_Review":
-            category = "Needs_Review"
+        category = str(rec.get("category") or "general").strip().strip("/")
         raw_path = Path(rec["raw_path"])
         xmp_path = Path(rec.get("xmp_path") or (paths["xmp_dir"] / f"{rec['stem']}.xmp"))
-        out_jpg = paths["exports_dir"] / category / f"{rec['stem']}.jpg"
+        out_jpg = output_base_dir / Path(category) / f"{rec['stem']}.jpg"
         jobs.append((rec, raw_path, xmp_path, out_jpg))
 
     results: list[dict[str, Any]] = []
@@ -173,7 +168,7 @@ def export_shoot(
                 res = fut.result()
                 results.append(res)
                 if res["status"] in ("exported", "skipped_existing"):
-                    rec["exported_path"] = res["out_jpg"]
+                    rec[manifest_field] = res["out_jpg"]
 
     save_manifest(paths["manifest_path"], manifest)
     return {
@@ -182,5 +177,72 @@ def export_shoot(
         "skipped": sum(1 for r in results if r["status"] == "skipped_existing"),
         "failed": sum(1 for r in results if r["status"] == "failed"),
         "workers_used": safe_workers,
+        "output_dir": str(output_base_dir),
         "results": results,
     }
+
+
+def render_previews(
+    target_dir: Path | str,
+    max_edge: int = 1280,
+    jpeg_quality: int = 88,
+    workers: int = MAX_SAFE_WORKERS,
+    overwrite: bool = True,
+    darktable_cli_path: str | Path | None = None,
+    crop_preset: str | None = None,
+    exposure_ev: float | None = None,
+    enable_subject_mask: bool | None = None,
+    auto_center_crop: bool = True,
+) -> dict[str, Any]:
+    """
+    Stage B render: generate precision XMPs and render fast 1280px review previews
+    into `<TARGET_DIR>/.darkroom_work/previews/<Category>/<stem>.jpg`.
+    """
+    paths = get_shoot_paths(target_dir)
+    return _run_darktable_batch(
+        target_dir=target_dir,
+        output_base_dir=paths["previews_dir"],
+        manifest_field="preview_path",
+        max_edge=max_edge,
+        jpeg_quality=jpeg_quality,
+        workers=workers,
+        overwrite=overwrite,
+        darktable_cli_path=darktable_cli_path,
+        crop_preset=crop_preset,
+        exposure_ev=exposure_ev,
+        enable_subject_mask=enable_subject_mask,
+        auto_center_crop=auto_center_crop,
+    )
+
+
+def export_shoot(
+    target_dir: Path | str,
+    max_edge: int = 2048,
+    jpeg_quality: int = 95,
+    workers: int = MAX_SAFE_WORKERS,
+    overwrite: bool = False,
+    darktable_cli_path: str | Path | None = None,
+    crop_preset: str | None = None,
+    exposure_ev: float | None = None,
+    enable_subject_mask: bool | None = None,
+    auto_center_crop: bool = True,
+) -> dict[str, Any]:
+    """
+    Stage B/C final export: generate XMP sidecars and export sRGB JPEGs
+    into `<TARGET_DIR>/exports/<Category>/<stem>.jpg` (max 2 workers).
+    """
+    paths = get_shoot_paths(target_dir)
+    return _run_darktable_batch(
+        target_dir=target_dir,
+        output_base_dir=paths["exports_dir"],
+        manifest_field="exported_path",
+        max_edge=max_edge,
+        jpeg_quality=jpeg_quality,
+        workers=workers,
+        overwrite=overwrite,
+        darktable_cli_path=darktable_cli_path,
+        crop_preset=crop_preset,
+        exposure_ev=exposure_ev,
+        enable_subject_mask=enable_subject_mask,
+        auto_center_crop=auto_center_crop,
+    )

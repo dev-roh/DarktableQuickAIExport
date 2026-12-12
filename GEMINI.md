@@ -1,121 +1,92 @@
-# Darkroom AI — Permanent Project Rules & Architecture (`GEMINI.md`)
+# Darkroom AI (`DarktableQuickAIExport`) — Permanent Project Rules & Architecture (`GEMINI.md`)
 
-This repository (`C:\Tools\darkroom-ai`) is a reusable, modular Python CLI + Streamlit photo-shoot darkroom pipeline. Future sessions modifying or extending this repo MUST follow every rule below unless the user explicitly overrides one.
+This repository (`https://github.com/dev-roh/DarktableQuickAIExport`, checked out locally at `C:\Tools\darkroom-ai`) is a reusable, two-stage AI-assisted Python CLI + Streamlit photo-shoot darkroom pipeline invoked globally from any `.ARW` / RAW folder via `/darkroom`. Future sessions modifying or extending this repo MUST follow every rule below unless explicitly overridden.
 
 ---
 
 ## 1. Repository & Directory Contract
 
-- **Application root:** `C:\Tools\darkroom-ai` holds all Python modules, `GEMINI.md`, `requirements.txt`, `README.md`, and the `.venv/` virtual environment.
-- **Target shoot root (`<TARGET_DIR>`):** Passed at runtime (e.g., `python cli.py "D:\Photos\Debrigarh_RAW"`). Never hardcode shoot-specific paths into the codebase.
+- **Application root:** Holds all Python modules, `GEMINI.md`, `requirements.txt`, `README.md`, and `.venv/`.
+- **Global Slash Command:** `~/.gemini/antigravity/skills/darkroom/SKILL.md` (`name: darkroom`, `disable-model-invocation: true`) enables running `/darkroom` inside `agy` from any shoot directory.
+- **Target shoot root (`<TARGET_DIR>`):** Passed at runtime (e.g., `cli.py --stage triage .` or `cli.py "D:\Photos\Debrigarh_RAW"`). Never hardcode shoot-specific paths into the codebase.
 - **Non-destructive RAW guarantee:** Source RAW files (`*.ARW`, `*.CR3`, `*.NEF`, `*.DNG`, `*.RAF`, `*.ORF`, `*.RW2`) inside `<TARGET_DIR>` are **read-only**. Never rename, move, overwrite, or delete source RAW files.
 - **Working directory (`<TARGET_DIR>\.darkroom_work\`):**
-  - `triage_manifest.json` — full per-frame metadata, blur/exposure metrics, burst ranks, categories, XMP overrides, and export status.
+  - `triage_manifest.json` — per-frame EXIF, subject-ROI acutance, 1–10 rating, burst rank, category, bounding box, and export state.
   - `thumbs/` — cached lightweight JPEG thumbnails (`<= 1024px`) extracted from embedded EXIF previews.
-  - `contact_sheets/` — labeled 512px-cell grid images (`contact_sheet_*.jpg`) for low-token LLM vision or manual review.
-  - `xmp/` — generated Darktable `.xmp` sidecar files (`<stem>.xmp`), kept out of the RAW folder unless explicitly requested.
+  - `grids/` — labeled 3x3 contact-sheet grids (`grid_*.jpg`, max `1536px` wide, `512px` per tile) containing Top-3 burst winners for Stage B AI vision inspection.
+  - `ai_decisions.json` — Stage B AI vision output (verified category, normalized `[x1, y1, x2, y2]` subject bounding box, crop preset, exposure/highlight/shadow/denoise/mask parameters).
+  - `xmp/` — generated Darktable `.xmp` sidecar files (`<stem>.xmp`).
+  - `previews/` — 1280px review previews rendered by `--stage render`.
   - `dt_config_w0/`, `dt_config_w1/` — isolated Darktable `--configdir` folders (one per worker).
-  - `blender/` — generated Blender VSE scripts, route-map assets, and temporary `.blend` files.
+  - `blender/` — optional Blender VSE scripts, GPS route-map cards, and `.blend` files.
 - **Exports directory (`<TARGET_DIR>\exports\`):**
-  - `<TARGET_DIR>\exports\<Category>\<stem>.jpg` — final sRGB JPEGs organized by category.
+  - `<TARGET_DIR>\exports\<category>\<stem>.jpg` — final sRGB JPEGs organized by category (supports nested categories such as `exports\landscapes\jungle\`).
   - `<TARGET_DIR>\exports\video\` — optional Blender VSE MP4 renders.
 
 ---
 
-## 2. Module Map (Keep Edits Local)
+## 2. Two-Stage `/darkroom` Workflow
+
+1. **Stage A — Local Python Fast Triage (`cli.py --stage triage .`, 0 tokens):**
+   - Streams one embedded EXIF thumbnail at a time in memory (never decodes full 26 MP RAW buffers).
+   - Evaluates **subject-ROI acutance** (center-biased Sobel saliency mask so shallow-DOF bokeh backgrounds are not penalized).
+   - Filters out empty frames, frames below `min_sharpness` (`45.0` default), and frames below the **70% burst-relative acutance cutoff** (`0.70 * max_burst_sharpness`).
+   - Clusters sequential shots into bursts (`<= 2.5s`), computes `1–10` ratings (`rating_1_10`), and retains **Top 3** per burst/scene.
+   - Stitches all Top-3 candidates into labeled **3x3 contact-sheet grids** (max `1536px` wide, `512px` per tile) in `.\.darkroom_work\grids\`.
+2. **Stage B — AI Vision Inspection & Precision XMP Render (`ai_decisions.json` + `cli.py --stage render .`):**
+   - `agy` visually inspects `.\.darkroom_work\grids\grid_*.jpg` (respecting optional user instructions like `/darkroom focus on birds, keep moodier`).
+   - Writes `.\.darkroom_work\ai_decisions.json` per Top-3 candidate with:
+     - Exact category from the standard taxonomy (`Section 4`).
+     - Normalized `[x1, y1, x2, y2]` subject bounding box for birds/animals/insects/subjects.
+     - Tailored `exposure_ev`, `highlight_recovery`, `shadow_lift`, `vibrance`, `denoise_level`, `sharpen_amount`, `crop_preset`, and feathered mask parameters.
+   - `cli.py --stage render .` merges `ai_decisions.json`, writes `.xmp` sidecars, renders `1280px` review previews via `darktable-cli` (max 2 workers), and launches the Streamlit review/export dashboard.
+3. **Final Export (`cli.py --stage export .` or Streamlit button):**
+   - Exports final sRGB 8-bit JPEGs (`quality=95`, default `2048px` max edge) into `.\exports\<category>\<stem>.jpg`.
+
+---
+
+## 3. Module Map (Keep Edits Local)
 
 | File | Responsibility |
 | :--- | :--- |
-| `cli.py` | Argparse CLI entrypoint (`run`, `triage`, `classify`, `export`, `video`, `ui`) and directory bootstrapping. |
-| `triage.py` | Streaming one-at-a-time embedded EXIF thumbnail extraction, EXIF parsing, subject-isolated blur scoring, Top-3 burst culling, and 512px contact-sheet generation. |
-| `classifier.py` | Category definitions, EXIF/visual heuristic pre-classification, confidence scoring, `Needs_Review` flagging, and contact-sheet label ingestion. |
-| `xmp_builder.py` | Darktable XMP sidecar generator: lens correction, tone/color baseline, ISO-aware denoise, subject/background masking, and crop/aspect-ratio rules. |
-| `dt_runner.py` | Subprocess runner for `darktable-cli` capped at `max_workers=2` with isolated `--configdir`s and `--library :memory:`. |
-| `app.py` | Streamlit review & override UI (filter by category/burst/rejected, inspect thumbnails & contact sheets, adjust crop/exposure/category, trigger export/video). |
-| `blender_vse.py` | Optional Blender headless VSE script generator & runner for map/route cards + slideshow video assembly. |
+| `cli.py` | Argparse CLI entrypoint (`--stage triage|render|export` plus `run`, `triage`, `classify`, `export`, `video`, `ui`). |
+| `triage.py` | Streaming EXIF/thumbnail extraction, subject-ROI acutance, 70% burst-relative cutoff, 1–10 ratings, Top-3 culling, and 3x3 512px grid stitching. |
+| `classifier.py` | 11-category taxonomy, EXIF/color heuristic fallback, `ai_decisions.json` validation & merging, and UI override persistence. |
+| `xmp_builder.py` | Darktable 5.6+ XMP generator: `lens` correction, `highlights`, `exposure`, `filmicrgb`, `colorbalancergb`, `diffuse`, `bilat`, subject-locked `vignette` mask, and subject-centered `crop`. |
+| `dt_runner.py` | Bounded 2-worker `darktable-cli` runner (`render_previews` and `export_shoot`) with isolated `--configdir`s and `--library :memory:`. |
+| `app.py` | Streamlit review & override dashboard (previews, 3x3 grids, AI decision inspection, per-frame sliders, final export). |
+| `blender_vse.py` | Optional Blender headless VSE script & GPS route-map card generator. |
 
 ---
 
-## 3. Categories
+## 4. Categories
 
 Standard shoot categories (extensible in `classifier.py`):
-1. `Birds` — Avian subjects (typically telephoto >= 200mm, fast shutter).
-2. `Mammals_Wildlife` — Terrestrial wildlife / safari subjects.
-3. `Landscape_Habitat` — Wide/medium focal lengths (<= 70mm), scenic vistas, habitats.
-4. `Macro_Detail` — Close-up flora, insects, textures.
-5. `People_Field` — Portraits, field team, camp/documentary shots.
-6. `General` — Keepable frames not fitting a specialized bucket.
-7. `Needs_Review` — Low-confidence / ambiguous shots routed to labeled 512px contact sheets for LLM vision or human review.
-8. Non-export triage states: `Rejected_Blur` (failed subject sharpness) and `Culled_Burst` (outside Top-3 in a burst).
+1. `birds`
+2. `animals`
+3. `insects`
+4. `reptiles_amphibians`
+5. `flora_flowers`
+6. `people`
+7. `landscapes/jungle`
+8. `landscapes/sunset_sunrise`
+9. `landscapes/waters`
+10. `landscapes/hills_scenic`
+11. `moon_astrophotography`
+- Fallbacks / non-export states: `general`, `needs_review`, `Rejected_Blur`, `Rejected_Empty`, `Culled_Burst`, `Rejected_AI`.
 
 ---
 
-## 4. Subject-Isolated Blur Filtering Rules
+## 5. Darktable Lens / Mask / Crop & JPEG Export Rules
 
-- **Core Principle:** Shallow depth-of-field shots (sharp wildlife/bird subject against creamy bokeh background) MUST NOT be penalized for blurred backgrounds.
-- **Algorithm (`triage.py`):**
-  1. Extract only the embedded EXIF thumbnail in memory (never decode the 26 MP RAW buffer).
-  2. Build a **subject region mask** combining:
-     - A soft center-biased spatial prior (central ~60% of frame).
-     - High-gradient saliency detection (Sobel gradient magnitude thresholded to isolate crisp in-focus subject edges/textures from smooth bokeh).
-  3. Compute Laplacian variance and Tenengrad energy **only within the subject mask** (`subject_sharpness`), plus highlight/shadow clipping percentages.
-  4. Frames with `subject_sharpness < min_subject_sharpness` (default configurable in CLI/UI) are marked `Rejected_Blur` unless manually overridden.
+- **Lens Correction (`lens`):** Automatically enabled when EXIF `lens_model` is present (distortion, TCA, vignetting).
+- **Subject-Locked Crop & Feathered Mask:** `subject_bbox` (`[x1, y1, x2, y2]`) centers both `crop` aspect framing and the feathered `vignette` peripheral mask onto the exact AI-detected subject rather than foreground branches.
+- **JPEG Export Specs:** `--icc-type SRGB`, `--out-ext jpg`, `--hq 1`, `--upscale 0`, `--apply-custom-presets 0`, JPEG quality `95` in isolated worker `darktablerc`, default max long edge `2048px` (`1280px` for `--stage render` previews).
 
 ---
 
-## 5. Top-3 Burst Culling Rules
+## 6. Hardware & Token Constraints (16 GB RAM / RTX 3060 6 GB VRAM)
 
-- **Burst Grouping:** Sort valid frames chronologically by EXIF `DateTimeOriginal` (fallback: file modified time). Group consecutive frames into a burst when `delta_seconds <= burst_gap_seconds` (default `2.5s`) and focal length / camera body match.
-- **Ranking:** Score each frame in a burst by `subject_sharpness` with penalties for severe highlight clipping (`> 8%`) or crushed shadows (`> 25%`).
-- **Selection:** Keep **Top 3** (`top_n = 3`) sharpest frames per burst (`keep = True`, `burst_rank = 1..3`). Mark remaining burst frames as `Culled_Burst` (`keep = False`).
-- **Safety Rule:** Every non-blurry singleton (burst size 1) is always kept (`burst_rank = 1`).
-
----
-
-## 6. Darktable Lens / Mask / Crop XMP Rules
-
-All XMPs are generated programmatically by `xmp_builder.py` into `<TARGET_DIR>\.darkroom_work\xmp\` and passed explicitly to `darktable-cli`:
-- **Lens Correction (`lens`):** Enabled automatically when EXIF lens metadata is available (distortion, TCA, vignetting correction).
-- **Baseline Tone & Color Stack:**
-  - `highlights`: Highlight reconstruction enabled.
-  - `exposure`: Configurable EV offset (`exposure_ev`, default `+0.25` for conservative RAW exposure headroom, adjustable per image in manifest/UI).
-  - `filmicrgb`: Tone curve mapping RAW dynamic range cleanly without clipped highlights.
-  - `colorbalancergb`: Subtle natural vibrance/saturation boost (`+8%` to `+12%` depending on category).
-  - `denoiseprofile`: ISO-scaled denoising (stronger above ISO 1600).
-  - `sharpen`: Category-tuned output sharpening (crisper for `Birds` / `Mammals_Wildlife`, gentler for `People_Field`).
-- **Subject / Background Masking:**
-  - Optional subject-pop radial/vignette mask (`vignette` / masked exposure separation) enabled by default for wildlife/bird/macro categories to gently darken peripheral distractors (`-0.25` to `-0.4` EV periphery) and draw focus to the subject without halos.
-- **Crop & Aspect Ratio Rules:**
-  - Supports presets: `original`, `3:2`, `16:9`, `4:5`, `1:1` (applied via `crop` module normalized bounds `[left, top, right, bottom]`).
-  - Optional subject-centered smart crop computed from the saliency bounding box when `auto_crop` is enabled, always respecting minimum margin padding.
-
----
-
-## 7. JPEG Export Specs
-
-Executed via `darktable-cli` in `dt_runner.py`:
-- **Color Profile:** `--icc-type SRGB`
-- **Format & Bit Depth:** 8-bit JPEG (`--out-ext jpg`), JPEG quality `95` (configured inside isolated worker `darktablerc`).
-- **Resolution:** Default max long edge `2048px` (`--width 2048 --height 2048 --upscale 0 --hq 1`), configurable to `0` for full-resolution archive export.
-- **Output Path:** `<TARGET_DIR>\exports\<Category>\<stem>.jpg`.
-- **Metadata:** Preserved from source RAW EXIF.
-
----
-
-## 8. Hardware & Low-Token Constraints (16 GB RAM / RTX 3060 6 GB VRAM)
-
-1. **Streaming Thumbnail Extraction:** Open one RAW file at a time (`with rawpy.imread(path)`), extract embedded EXIF preview bytes (`extract_thumb()` with `exifread` fallback), close immediately, and call `gc.collect()` periodically. **Never** call `raw.postprocess()` on full 26 MP RAW buffers during triage or classification.
-2. **Parallel Worker Cap:** `darktable-cli` MUST run with at most **2 parallel workers** (`max_workers <= 2`). Each worker MUST receive an isolated `--configdir` (`dt_config_w0`, `dt_config_w1`) and `--library :memory:` so SQLite locks never collide and OpenCL allocations stay safely within 6 GB VRAM.
-3. **Contact-Sheet LLM Vision Review:** When shots are flagged `Needs_Review` (or requested for AI classification), generate labeled contact-sheet grids (`<= 512px` per cell, 4x4 or 5x4 grid) in `<TARGET_DIR>\.darkroom_work\contact_sheets\` rather than sending individual images.
-
----
-
-## 9. Optional Blender Map / VSE Video Rules
-
-- Handled exclusively in `blender_vse.py`.
-- Triggered only on explicit user request (`cli.py video` or Streamlit UI button).
-- Uses exported JPEGs (`<TARGET_DIR>\exports\`) plus EXIF timestamps/GPS coordinates from `triage_manifest.json`.
-- Generates a self-contained Blender Python script in `<TARGET_DIR>\.darkroom_work\blender\build_vse_story.py` and optionally runs `blender --background --python ...` to render a `1920x1080` (or `3840x2160`) 30fps H.264 MP4 (`FFMPEG`) with:
-  - Optional GPS route-map intro/overlay card if GPS EXIF tags exist (or shoot title card if absent).
-  - Chronological image strips in Blender's VSE (`SequenceEditor`) with smooth crossfades and subtle Ken Burns scale/pan keyframes.
-- Output saved to `<TARGET_DIR>\exports\video\shoot_recap.mp4`.
+1. **Streaming Thumbnail Extraction:** Never call `raw.postprocess()` during triage. Open one RAW file at a time, extract embedded preview bytes, and periodically `gc.collect()`.
+2. **Parallel Worker Cap:** `darktable-cli` MUST run with `max_workers <= 2`, isolated `--configdir`s, and `--library :memory:`.
+3. **3x3 Contact-Sheet Grids:** Inspect Top-3 candidates in 3x3 grids (max `1536px` wide, `512px` per tile) rather than sending full-res individual images to LLM vision.

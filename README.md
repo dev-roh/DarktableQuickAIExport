@@ -1,56 +1,38 @@
-# Darkroom AI
+# DarktableQuickAIExport (Darkroom AI)
 
-Modular, non-destructive Python CLI + Streamlit photo-shoot triage, Darktable XMP generation, JPEG export, and optional Blender VSE video pipeline.
+Reusable, two-stage AI-assisted Python CLI + Streamlit + Darktable pipeline for RAW photo shoots, executable from **any** RAW folder via the global Antigravity slash command `/darkroom`.
 
-Designed for 16 GB RAM and 6 GB VRAM (RTX 3060) hardware limits:
-- Streams **one embedded EXIF thumbnail at a time** in memory (never decodes full 26 MP RAW buffers during triage).
-- Uses **subject-isolated sharpness scoring** so shallow-DOF wildlife/bird shots with creamy bokeh are preserved.
-- Performs **Top-3 burst culling** by timestamp and sharpness.
-- Generates **labeled 512px contact-sheet grids** for low-token LLM vision or human review.
-- Caps `darktable-cli` at **2 parallel workers** with isolated `--configdir` folders.
-- Keeps all working artifacts in `<TARGET_DIR>\.darkroom_work\` and final exports in `<TARGET_DIR>\exports\`, while keeping scripts and `.venv` cleanly inside `C:\Tools\darkroom-ai`.
+Optimized for 16 GB RAM, RTX 3060 (6 GB VRAM), and low token usage:
+- **Stage A (`--stage triage`, 0 tokens):** Streams one embedded EXIF thumbnail at a time, scores **subject-ROI acutance**, applies a **70% burst-relative cutoff**, assigns `1–10` ratings, selects **Top-3** per burst/scene, and stitches labeled **3x3 grids** (max `1536px` wide, `512px` per tile) into `.darkroom_work\grids\`.
+- **Stage B (AI Vision + `--stage render`):** Inspects the 3x3 grids, writes per-frame categories, normalized `[x1, y1, x2, y2]` subject bounding boxes, and tailored tone/denoise/mask edits to `.darkroom_work\ai_decisions.json`, generates Darktable `.xmp` sidecars, renders 1280px previews via `darktable-cli` (max 2 workers with isolated `--configdir`s), and opens the Streamlit review/export dashboard.
+- **Final Export (`--stage export`):** Exports sRGB JPEGs (`quality=95`, `2048px` default) organized into `.\exports\<category>\<stem>.jpg`.
 
-## Quick Start
+## CLI Usage
 
-Activate `.venv` in `C:\Tools\darkroom-ai`:
+From any `.ARW` / RAW shoot directory:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
-python cli.py --help
+# Stage A: 0-token local triage + 3x3 contact-sheet grids
+C:\Tools\darkroom-ai\.venv\Scripts\python.exe C:\Tools\darkroom-ai\cli.py --stage triage .
+
+# Stage B: Generate AI-tailored XMPs, render 1280px previews, and launch Streamlit UI
+C:\Tools\darkroom-ai\.venv\Scripts\python.exe C:\Tools\darkroom-ai\cli.py --stage render .
+
+# Final sRGB JPEG export into .\exports\<category>\
+C:\Tools\darkroom-ai\.venv\Scripts\python.exe C:\Tools\darkroom-ai\cli.py --stage export .
 ```
 
-### Run Full Pipeline on Any RAW Folder
+## Categories
 
-```powershell
-python cli.py "D:\Photos\Debrigarh_RAW"
-```
+`birds`, `animals`, `insects`, `reptiles_amphibians`, `flora_flowers`, `people`, `landscapes/jungle`, `landscapes/sunset_sunrise`, `landscapes/waters`, `landscapes/hills_scenic`, `moon_astrophotography`.
 
-### Subcommands
+## Module Map
 
-```powershell
-# 1. Triage only (EXIF extraction, subject-blur filter, Top-3 burst culling, contact sheets)
-python cli.py triage "D:\Photos\Debrigarh_RAW"
-
-# 2. Classify & build contact sheets for ambiguous shots
-python cli.py classify "D:\Photos\Debrigarh_RAW"
-
-# 3. Generate XMP sidecars and export JPEGs via darktable-cli (max 2 workers)
-python cli.py export "D:\Photos\Debrigarh_RAW" --max-edge 2048 --crop 3:2
-
-# 4. Launch Streamlit review UI pointed at a shoot folder
-python cli.py ui "D:\Photos\Debrigarh_RAW"
-
-# 5. Optional: Build Blender VSE video recap (with GPS route card if GPS EXIF present)
-python cli.py video "D:\Photos\Debrigarh_RAW" --render
-```
-
-## Project Structure
-
-- `GEMINI.md` — Permanent darkroom rules, categories, XMP/export specs, and hardware constraints.
-- `cli.py` — Unified CLI entrypoint.
-- `triage.py` — Embedded thumbnail extraction, subject-isolated blur filtering, burst culling, contact-sheet builder.
-- `classifier.py` — Category heuristics, confidence scoring, and contact-sheet override ingestion.
-- `xmp_builder.py` — Darktable XMP generator (lens correction, tone/color, subject mask, crop).
-- `dt_runner.py` — 2-worker isolated `darktable-cli` exporter.
-- `app.py` — Streamlit interactive review and export dashboard.
-- `blender_vse.py` — Optional Blender map/VSE video generator.
+- `GEMINI.md` — Permanent architecture, rules, and constraints.
+- `cli.py` — `--stage triage|render|export` and subcommand CLI entrypoint.
+- `triage.py` — Embedded EXIF thumbnail triage, subject-ROI acutance, 70% burst cutoff, Top-3 culling, 3x3 512px grids.
+- `classifier.py` — 11-category taxonomy, heuristic fallback, and `ai_decisions.json` ingestion.
+- `xmp_builder.py` — Darktable 5.6+ XMP sidecars with lens correction, subject-locked crop, and feathered radial masks.
+- `dt_runner.py` — 2-worker isolated `darktable-cli` preview & export runner.
+- `app.py` — Streamlit review, override, and export workbench.
+- `blender_vse.py` — Optional Blender VSE + GPS route-map MP4 generator.
