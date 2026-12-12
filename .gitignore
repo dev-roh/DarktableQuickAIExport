@@ -1,0 +1,29 @@
+# Virtual environment & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Shoot working artifacts & exports (never commit user photos or intermediates)
+.darkroom_work/
+exports/
+
+# RAW photography files
+*.ARW
+*.arw
+*.CR2
+*.CR3
+*.NEF
+*.DNG
+*.RAF
+*.ORF
+*.RW2
+
+# Blender & OS artifacts
+*.blend
+*.blend1
+.DS_Store
+Thumbs.db
